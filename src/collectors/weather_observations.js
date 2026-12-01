@@ -10,6 +10,10 @@ import WethrPushClient from './wethrPushClient.js';
 import { aggregateRuleMetar, RULE_METAR_MAX_REPORTS } from './weather-rule-metar.js';
 import { WeatherRuleMetarStore } from './weather-rule-metar-store.js';
 import { getRuleMetarTargets } from './weather-rule-metar-targets.js';
+import {
+    computeSettlementAuthBackoffMs,
+    resolveMetarPollingPolicy,
+} from './weather-obs-rate-policy.js';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -62,6 +66,7 @@ class WeatherObservationsCollector extends BaseCollector {
         this.settlementEveryTicks = 6;
         this.settlementOffset = 1;
         this.settlementRunning = false;
+        this.settlementBackoffUntilMs = 0;
         this.metarConcurrency = 4;
         this.settlementConcurrency = 8;
         // METAR 热/冷配置
@@ -253,7 +258,12 @@ class WeatherObservationsCollector extends BaseCollector {
             return true;
         };
 
-        const limit = pLimit(this.metarConcurrency);
+        const policy = resolveMetarPollingPolicy({
+            proxyCount: proxies.length,
+            chunkCount: chunkList.length,
+            intervalMs: this.intervalMs,
+        });
+        const limit = pLimit(policy.concurrency);
         const byStation = new Map();
         // Attached only to this result, never cached across polling cycles.
         byStation.ruleSnapshots = new Map();
@@ -265,17 +275,26 @@ class WeatherObservationsCollector extends BaseCollector {
         await Promise.all(chunkList.map((chunk, idx) => limit(async () => {
             const isHot = chunk.some(s => isStationHot(s));
             if (isHot) hotChunks++;
-            const lastTick = this.metarLastPolled.get(idx) || 0;
-            const ticksSinceLast = this.tick - lastTick;
-            // 冷 chunk + 还没到拉取间隔 → 跳过本 tick
-            if (!isHot && ticksSinceLast < this.metarColdEveryTicks) {
-                skipped++;
-                return;
+            const requiredTicks = isHot ? policy.hotEveryTicks : policy.coldEveryTicks;
+            const hasPolled = this.metarLastPolled.has(idx);
+            if (!hasPolled && policy.directMode) {
+                // Stagger initial direct-IP polls across hotEveryTicks so all chunks
+                // never fire in a single burst tick.
+                if ((this.tick - 1) < (idx % policy.hotEveryTicks)) {
+                    skipped++;
+                    return;
+                }
+            } else if (hasPolled) {
+                const ticksSinceLast = this.tick - this.metarLastPolled.get(idx);
+                if (ticksSinceLast < requiredTicks) {
+                    skipped++;
+                    return;
+                }
             }
             this.metarLastPolled.set(idx, this.tick);
-            // 最多尝试 2 次：第 1 次用洗牌后的 proxy[idx]，失败后换 proxy[idx+1]
+            // Proxy mode: up to 2 attempts rotating proxy; direct mode: 1 attempt (next tick retries naturally)
             let lastErr = null;
-            for (let attempt = 0; attempt < 2; attempt++) {
+            for (let attempt = 0; attempt < policy.maxAttempts; attempt++) {
                 if (attempt > 0) retried++;
                 const proxyConfig = proxies.length > 0
                     ? proxies[(idx + attempt) % proxies.length]
@@ -327,9 +346,10 @@ class WeatherObservationsCollector extends BaseCollector {
                     return; // 成功，跳出 retry 循环
                 } catch (e) {
                     lastErr = e;
-                    if (attempt === 0) {
+                    const status = e.response?.status;
+                    if (status === 429 && policy.directMode) break;
+                    if (attempt + 1 < policy.maxAttempts) {
                         // 第一次失败：debug log 不刷屏，下一次换 proxy 重试
-                        const status = e.response?.status;
                         const detail = this._requestErrorDetail(e);
                         logger.debug(`[METAR] chunk ${chunk.join(',')} via ${proxyTag} failed: ${status ? `HTTP ${status} ` : ''}${detail}, retrying`);
                     }
@@ -338,7 +358,7 @@ class WeatherObservationsCollector extends BaseCollector {
             failed++;
             const status = lastErr?.response?.status;
             const detail = this._requestErrorDetail(lastErr);
-            logger.warn(`❌ [METAR] chunk ${chunk.join(',')} failed both attempts: ${status ? `HTTP ${status} ` : ''}${detail}`);
+            logger.warn(`❌ [METAR] chunk ${chunk.join(',')} failed (${policy.maxAttempts} attempt${policy.maxAttempts > 1 ? 's' : ''}): ${status ? `HTTP ${status} ` : ''}${detail}`);
         })));
 
         if (failed > 0 || retried > 0 || skipped > 0) {
@@ -623,8 +643,8 @@ class WeatherObservationsCollector extends BaseCollector {
         if (this.targets.length === 0) return [];
         // 并发 settlement，避免 46 城串行跑 4 分钟（实际上根本无法 2min 跑完一轮）。
         // fetchSettlementOne 内部每次 retry 都随机抽 proxy，多并发也会自然摊匀到 proxy 池。
-        const limit = pLimit(this.settlementConcurrency);
-        let success = 0, failed = 0;
+        const limit = pLimit(this.proxyPool.length > 0 ? this.settlementConcurrency : 2);
+        let success = 0, failed = 0, authFailed = 0;
         const allUpdates = [];
         const t0 = Date.now();
 
@@ -639,12 +659,23 @@ class WeatherObservationsCollector extends BaseCollector {
                 logger.info(`✅ [Settlement|${target.station}|${target.name}] ${summary || 'no data'}`);
                 success++;
             } catch (e) {
-                logger.warn(`❌ [Settlement|${target.station}|${target.name}] ${e.message}`);
+                const status = e?.response?.status;
+                if (status === 401 || status === 403) authFailed++;
+                if (authFailed <= 3 || (status !== 401 && status !== 403)) {
+                    logger.warn(`❌ [Settlement|${target.station}|${target.name}] ${e.message}`);
+                }
                 failed++;
             }
         })));
 
         const elapsed = Date.now() - t0;
+        const backoffMs = computeSettlementAuthBackoffMs({ success, authFailed });
+        if (backoffMs > 0) {
+            this.settlementBackoffUntilMs = Date.now() + backoffMs;
+            logger.warn(`⚠️ [Settlement] all ${authFailed}/${this.targets.length} failed with auth error (401/403); backing off ${Math.round(backoffMs / 60000)}m to protect api.weather.com`);
+        } else if (success > 0) {
+            this.settlementBackoffUntilMs = 0;
+        }
         logger.info(`🧾 [Settlement] cycle done in ${(elapsed / 1000).toFixed(1)}s. success=${success}, failed=${failed}, updates=${allUpdates.length}`);
         return allUpdates;
     }
@@ -1052,7 +1083,9 @@ class WeatherObservationsCollector extends BaseCollector {
         // 不 await，避免 settlement 单轮 30-60s 把 METAR 3s 节奏卡死
         // 用 settlementRunning 防止同时跑多个 cycle 抢 proxy
         if (this.tick % this.settlementEveryTicks === this.settlementOffset % this.settlementEveryTicks) {
-            if (!this.settlementRunning) {
+            if (Date.now() < this.settlementBackoffUntilMs) {
+                logger.debug('[Settlement] auth backoff active, skipping cycle');
+            } else if (!this.settlementRunning) {
                 this.settlementRunning = true;
                 this.runSettlementTick()
                     .then(updates => updates.length > 0 ? this.publishUpdates(updates) : null)
