@@ -303,7 +303,7 @@ class WeatherObservationsCollector extends BaseCollector {
                 const url = `${METAR_BASE}?ids=${chunk.join(',')}&format=json&hours=48`;
                 try {
                     const resp = await axios.get(url, {
-                        timeout: 6000,
+                        timeout: policy.timeoutMs,
                         headers: {
                             'User-Agent': 'news-tracker/1.0 (contact: openclaw-agent)',
                             'Accept': 'application/json',

@@ -2,6 +2,8 @@ const DEFAULT_INTERVAL_MS = 3000;
 const DIRECT_MAX_PEAK_RPM = 70;
 const DIRECT_MIN_HOT_EVERY_TICKS = 5;
 const DIRECT_MIN_COLD_EVERY_TICKS = 15;
+const PROXY_METAR_TIMEOUT_MS = 6000;
+const DIRECT_METAR_TIMEOUT_MS = 10000;
 const SETTLEMENT_AUTH_BACKOFF_MS = 30 * 60 * 1000;
 
 /**
@@ -11,7 +13,7 @@ const SETTLEMENT_AUTH_BACKOFF_MS = 30 * 60 * 1000;
  * 100 req/min per-IP ceiling while keeping every chunk refreshed well within a minute.
  *
  * @param {{proxyCount:number,chunkCount:number,intervalMs?:number}} input
- * @returns {{hotEveryTicks:number,coldEveryTicks:number,concurrency:number,maxAttempts:number,directMode:boolean}}
+ * @returns {{hotEveryTicks:number,coldEveryTicks:number,concurrency:number,maxAttempts:number,timeoutMs:number,directMode:boolean}}
  */
 export function resolveMetarPollingPolicy({
     proxyCount = 0,
@@ -25,6 +27,7 @@ export function resolveMetarPollingPolicy({
             coldEveryTicks: 5,
             concurrency: 4,
             maxAttempts: 2,
+            timeoutMs: PROXY_METAR_TIMEOUT_MS,
             directMode: false,
         };
     }
@@ -39,6 +42,7 @@ export function resolveMetarPollingPolicy({
         coldEveryTicks,
         concurrency: 2,
         maxAttempts: 1,
+        timeoutMs: DIRECT_METAR_TIMEOUT_MS,
         directMode: true,
     };
 }

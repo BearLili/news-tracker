@@ -12,6 +12,7 @@ test('proxy pool mode preserves legacy METAR cadence and concurrency', () => {
         coldEveryTicks: 5,
         concurrency: 4,
         maxAttempts: 2,
+        timeoutMs: 6000,
         directMode: false,
     });
 });
@@ -22,6 +23,7 @@ test('direct single-IP mode keeps worst-case all-hot METAR rate strictly below 7
         assert.equal(policy.directMode, true);
         assert.equal(policy.concurrency, 2);
         assert.equal(policy.maxAttempts, 1);
+        assert.equal(policy.timeoutMs, 10000);
         const ticksPerMin = 60_000 / 3000;
         const maxPeakRpm = (chunkCount * ticksPerMin) / policy.hotEveryTicks;
         const allColdRpm = (chunkCount * ticksPerMin) / policy.coldEveryTicks;
